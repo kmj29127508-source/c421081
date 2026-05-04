@@ -1,0 +1,234 @@
+"""
+원예장비 제조업체 총괄생산계획(APP) 시스템
+스마트제조 중간과제 - Streamlit 웹앱
+강의록: 총괄생산계획 (Chunghun Ha, Hongik University)
+"""
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+import plotly.express as px
+from plotly.subplots import make_subplots
+from pyomo.environ import (
+    ConcreteModel, Var, Objective, Constraint,
+    NonNegativeReals, NonNegativeIntegers,
+    SolverFactory, value, minimize, Suffix
+)
+import warnings
+warnings.filterwarnings("ignore")
+
+# ── 페이지 설정 ──────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="원예장비 총괄생산계획 시스템",
+    page_icon="🌿",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── CSS ──────────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap');
+
+html, body, [class*="css"] { font-family: 'Noto Sans KR', sans-serif; }
+
+/* 헤더 */
+.hero {
+    background: linear-gradient(135deg,#0a2e1a 0%,#0f3d28 60%,#0a2e1a 100%);
+    border: 1px solid #1a6b3a;
+    border-radius: 14px;
+    padding: 1.8rem 2.2rem;
+    margin-bottom: 1.4rem;
+    position: relative; overflow: hidden;
+}
+.hero::after {
+    content:'';position:absolute;top:-60px;right:-60px;
+    width:220px;height:220px;
+    background:radial-gradient(circle,rgba(34,197,94,.10) 0%,transparent 70%);
+    pointer-events:none;
+}
+.hero-title { font-size:1.75rem;font-weight:700;color:#f0fdf4;margin:0 0 .25rem; letter-spacing:-.5px; }
+.hero-sub   { color:#86efac;font-size:.82rem;letter-spacing:2px;text-transform:uppercase;font-weight:300; }
+
+/* KPI */
+.kpi { background:#161b22;border:1px solid #21262d;border-radius:10px;
+       padding:1rem 1.3rem;margin-bottom:.7rem;transition:border-color .2s; }
+.kpi:hover { border-color:#22c55e; }
+.kpi-label { font-size:.68rem;color:#8b949e;text-transform:uppercase;letter-spacing:1.5px;margin-bottom:.3rem; }
+.kpi-value { font-family:'IBM Plex Mono',monospace;font-size:1.55rem;font-weight:600;color:#f0fdf4; }
+.kpi-sub   { font-size:.75rem;margin-top:.15rem; }
+.green { color:#22c55e; } .red { color:#f87171; } .yellow { color:#fbbf24; } .blue { color:#60a5fa; }
+
+/* 섹션 */
+.sec-title {
+    font-size:1rem;font-weight:600;color:#e2e8f0;
+    border-bottom:2px solid #1a6b3a;padding-bottom:.4rem;margin-bottom:1rem;
+}
+
+/* 알림박스 */
+.box-green { background:#0d2b1e;border-left:3px solid #22c55e;border-radius:0 8px 8px 0;
+             padding:.75rem 1rem;margin:.4rem 0;font-size:.83rem;color:#bbf7d0; }
+.box-yellow{ background:#2d1f0a;border-left:3px solid #f59e0b;border-radius:0 8px 8px 0;
+             padding:.75rem 1rem;margin:.4rem 0;font-size:.83rem;color:#fde68a; }
+.box-red   { background:#2d0f0f;border-left:3px solid #f87171;border-radius:0 8px 8px 0;
+             padding:.75rem 1rem;margin:.4rem 0;font-size:.83rem;color:#fca5a5; }
+
+/* 탭 */
+.stTabs [data-baseweb="tab"] {
+    background:#161b22;border:1px solid #21262d;border-radius:8px;
+    color:#8b949e;padding:.35rem 1.1rem;font-size:.88rem;
+}
+.stTabs [aria-selected="true"] {
+    background:#0f3d28 !important;color:#4ade80 !important;border-color:#1a6b3a !important;
+}
+
+/* 테이블 헤더색 */
+thead tr th { background:#1a4d30 !important; color:#f0fdf4 !important; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Pyomo 최적화 모델 (강의록 그대로)
+# ════════════════════════════════════════════════════════════════════════════
+def solve_app(demand, params, model_type="LP"):
+    """
+    강의록 수식을 그대로 구현한 총괄생산계획 Pyomo 모델
+    결정변수: W, H, L, P, I, S, C, O
+    목적함수: Z = Σ(640*Wt + 6*Ot + 300*Ht + 500*Lt + 2*It + 5*St + 10*Pt + 30*Ct)
+    """
+    TH = len(demand)
+    TIME = range(0, TH + 1)
+    T    = range(1, TH + 1)
+
+    p = params
+    reg_labor_cost = p["wage_reg"] * p["hours_per_day"] * p["days_per_month"]
+    domain = NonNegativeIntegers if model_type == "IP" else NonNegativeReals
+
+    m = ConcreteModel()
+    m.W = Var(TIME, domain=domain)
+    m.H = Var(TIME, domain=domain)
+    m.L = Var(TIME, domain=domain)
+    m.P = Var(TIME, domain=domain)
+    m.I = Var(TIME, domain=domain)
+    m.S = Var(TIME, domain=domain)
+    m.C = Var(TIME, domain=domain)
+    m.O = Var(TIME, domain=domain)
+
+    m.Cost = Objective(
+        expr=sum(
+            reg_labor_cost * m.W[t]
+            + p["wage_ot"]   * m.O[t]
+            + p["hire_cost"] * m.H[t]
+            + p["fire_cost"] * m.L[t]
+            + p["inv_cost"]  * m.I[t]
+            + p["back_cost"] * m.S[t]
+            + p["material"]  * m.P[t]
+            + p["sub_cost"]  * m.C[t]
+            for t in T
+        ),
+        sense=minimize
+    )
+
+    m.labor = Constraint(T, rule=lambda m, t:
+        m.W[t] == m.W[t-1] + m.H[t] - m.L[t])
+
+    cap_per_worker = (1 / p["std_time"]) * p["hours_per_day"] * p["days_per_month"]
+    m.capacity = Constraint(T, rule=lambda m, t:
+        m.P[t] <= cap_per_worker * m.W[t] + (1/p["std_time"]) * m.O[t])
+
+    D = [0] + list(demand)
+    m.inventory = Constraint(T, rule=lambda m, t:
+        m.I[t] == m.I[t-1] + m.P[t] + m.C[t] - D[t] - m.S[t-1] + m.S[t])
+
+    m.overtime = Constraint(T, rule=lambda m, t:
+        m.O[t] <= p["max_ot_per_person"] * m.W[t])
+
+    m.W0 = Constraint(rule=m.W[0] == p["init_workers"])
+    m.I0 = Constraint(rule=m.I[0] == p["init_inv"])
+    m.S0 = Constraint(rule=m.S[0] == 0)
+    m.last_inventory = Constraint(rule=m.I[TH] >= p["final_inv"])
+    m.last_shortage  = Constraint(rule=m.S[TH] == 0)
+
+    solver = SolverFactory("glpk")
+    result = solver.solve(m, tee=False)
+
+    status = str(result.solver.termination_condition)
+    if status != "optimal":
+        return None, status
+
+    rows = []
+    for t in T:
+        rows.append({
+            "기간": f"{t}월",
+            "수요(D)":     D[t],
+            "작업자(W)":   round(value(m.W[t]), 2),
+            "고용(H)":     round(value(m.H[t]), 2),
+            "해고(L)":     round(value(m.L[t]), 2),
+            "생산량(P)":   round(value(m.P[t]), 2),
+            "재고(I)":     round(value(m.I[t]), 2),
+            "부족재고(S)": round(value(m.S[t]), 2),
+            "외주(C)":     round(value(m.C[t]), 2),
+            "초과근무(O)": round(value(m.O[t]), 2),
+        })
+    df = pd.DataFrame(rows)
+
+    cost_detail = {}
+    for t in T:
+        cost_detail[f"{t}월"] = {
+            "정규노동비": round(reg_labor_cost * value(m.W[t])),
+            "초과근무비": round(p["wage_ot"]  * value(m.O[t])),
+            "고용비":     round(p["hire_cost"] * value(m.H[t])),
+            "해고비":     round(p["fire_cost"] * value(m.L[t])),
+            "재고유지비": round(p["inv_cost"]  * value(m.I[t])),
+            "부족재고비": round(p["back_cost"] * value(m.S[t])),
+            "재료비":     round(p["material"]  * value(m.P[t])),
+            "하청비":     round(p["sub_cost"]  * value(m.C[t])),
+        }
+
+    return {
+        "df": df,
+        "total_cost": round(value(m.Cost)),
+        "cost_detail": cost_detail,
+        "status": status,
+        "TH": TH,
+        "D": D,
+    }, "optimal"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  사이드바
+# ════════════════════════════════════════════════════════════════════════════
+with st.sidebar:
+    st.markdown("## 🌿 총괄생산계획")
+    st.markdown("**원예장비 제조업체**")
+    st.divider()
+
+    st.markdown("### 📅 수요 예측 (개/월)")
+    n_periods = st.selectbox("계획 기간(월)", [6, 7, 8, 9, 10, 12], index=0)
+
+    default_demand = [1600, 3000, 3200, 3800, 2200, 2200]
+    demand_inputs = []
+    cols_d = st.columns(2)
+    for i in range(n_periods):
+        default = default_demand[i] if i < len(default_demand) else 2000
+        with cols_d[i % 2]:
+            v = st.number_input(f"{i+1}월", min_value=0, max_value=20000,
+                                value=default, step=100, key=f"d{i}")
+        demand_inputs.append(v)
+
+    st.divider()
+    st.markdown("### ⚙️ 파라미터 설정")
+
+    with st.expander("💰 비용 파라미터 (천원)", expanded=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            sale_price = st.number_input("판매단가",        value=40,  step=1)
+            material   = st.number_input("재료비/개",        value=10,  step=1)
+            inv_cost   = st.number_input("재고유지비/개/월", value=2,   step=1)
+            back_cost  = st.number_input("부재고비/개/월",   value=5,   step=1)
+        with c2:
+            hire_cost  = st.number_input("고용비/인",        value=300, step=10)
+            fire_cost  = st.number_input("해고비/인",        value=500, step=10)
+            sub_cost   = st.number_input("
